@@ -27,6 +27,17 @@ function getDomain(url) {
   }
 }
 
+function stripMarkdown(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/^\s*#{1,6}\s*/gm, '')
+    .replace(/#{2,}/g, '')
+    .replace(/(?:^|\s)#(?=\s|$)/g, ' ')
+    .replace(/\*+/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 function SliceIcon({ kind }) {
   if (kind === 'table') return <Table2 className="h-4 w-4 text-flame-accent" />;
   if (kind === 'chart') return <BarChart3 className="h-4 w-4 text-flame-accent" />;
@@ -328,14 +339,24 @@ export default function App() {
                             </span>
                           </div>
 
-                          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-flame-surface">
+                          <div className="mt-2.5 flex items-center gap-2">
+                            <span className="shrink-0 text-[11px] font-medium text-flame-muted">Trust</span>
                             <div
-                              className="h-full rounded-full bg-flame-accent transition-all"
-                              style={{ width: `${Math.max(4, Math.min(100, trustPct))}%` }}
-                            />
+                              className="h-1.5 flex-1 overflow-hidden rounded-full bg-flame-surface"
+                              role="progressbar"
+                              aria-label="Trust score"
+                              aria-valuenow={Math.max(0, Math.min(100, trustPct))}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                            >
+                              <div
+                                className="h-full rounded-full bg-flame-accent transition-all"
+                                style={{ width: `${Math.max(4, Math.min(100, trustPct))}%` }}
+                              />
+                            </div>
                           </div>
 
-                          <p className="mt-2.5 text-xs leading-relaxed text-flame-muted break-words">{item.why}</p>
+                          <p className="mt-2.5 text-xs leading-relaxed text-flame-muted break-words">{stripMarkdown(item.why)}</p>
 
                           <div className="mt-3 flex flex-wrap items-center gap-2">
                             <button
