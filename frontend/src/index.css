@@ -1,0 +1,15 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  background-color: #F7F8F3;
+  color: #202820;
+  overflow-x: hidden;
+}
+
+::selection {
+  background-color: #DCECC4;
+  color: #202820;
+}

@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+*.sqlite
+*.sqlite3
+*.db
+.flamesearch_cache*
+frontend/dist/
+.pytest_cache/
+.pytest_tmp/

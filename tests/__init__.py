@@ -1,0 +1,1 @@
+"""FLAMESEARCH test suite."""
