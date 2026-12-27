@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 
 from app.models.contracts import MAX_RESULTS, MAX_WHY_LEN, FindResult
-from app.search.normalize import canonicalize_url, days_old, extract_domain, normalize_date, tokenize_keywords
+from app.search.normalize import canonicalize_url, days_old, extract_domain, normalize_date, tokenize_keywords, unwrap_viewer_url
 
 
 @dataclass
@@ -164,6 +164,12 @@ LOW_SIGNAL_DOMAINS = (
     "cloudadvisor",
     "coupon",
     "cheap-",
+    "contentfarm",
+    "promo-code",
+    "discount-code",
+    "dealspotr",
+    "retailmenot",
+    "affiliate",
 )
 
 # Hosts where matching dom_stem in query_lower must NOT imply first-party authority.
@@ -225,6 +231,22 @@ ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "starting", "volunteer", "neighborhood", "school", "teaching",
         "lesson", "kitchen",
     ),
+    "research": (
+        "study", "paper", "methodology", "benchmark", "empirical", "dataset",
+        "results", "evaluation", "experiment", "citation", "proceedings",
+    ),
+    "medical": (
+        "clinical", "safety", "dosage", "trial", "patient", "treatment",
+        "fda", "adverse", "warning", "approved", "contraindication",
+    ),
+    "operations": (
+        "sla", "uptime", "outage", "incident", "limits", "quotas",
+        "monitoring", "latency", "failover", "throughput", "availability",
+    ),
+    "product": (
+        "pricing", "features", "limitations", "plan", "tier", "comparison",
+        "roadmap", "integration", "onboarding", "enterprise",
+    ),
 }
 
 _ROLE_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -235,6 +257,10 @@ _ROLE_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("disaster", "relief", "emergency", "humanitarian", "crisis"), ("disaster", "relief", "emergency", "deployment", "shelter")),
     (("festival", "open-air", "concert", "event"), ("outdoor", "festival", "event", "catering", "venue")),
     (("community", "cooking", "course", "culinary", "education", "workshop"), ("community", "cooking", "course", "class", "education")),
+    (("research", "scientist", "academic", "analyst"), ("methodology", "benchmark", "study")),
+    (("medical", "health", "clinical", "doctor", "nurse"), ("clinical", "safety", "fda")),
+    (("operations", "ops", "devops", "sre"), ("sla", "limits", "uptime")),
+    (("product", "pm", "business"), ("pricing", "features", "limitations")),
 )
 
 _NON_EN_LOCALE_RE = re.compile(
@@ -244,7 +270,23 @@ _NON_EN_LOCALE_RE = re.compile(
 _MIRROR_PREFIX_RE = re.compile(r"^www\d*\.")
 _LISTICLE_RE = re.compile(
     r"\b(?:top\s+\d+|\d+\s+best|best\s+[a-z0-9\s-]{2,32}\s+(?:ranked|guide|tools|picks|for\s+20\d{2})|"
-    r"compared\s+by\s+experts|buyer'?s?\s+guide|roundup|alternatives\s+to|review\s+20\d{2}|listicle)\b",
+    r"compared\s+by\s+experts|buyer'?s?\s+guide|roundup|alternatives\s+to|review\s+20\d{2}|listicle|"
+    r"promo\s+codes?|coupon\s+codes?|discount\s+codes?|affiliate\s+link)\b",
+    re.IGNORECASE,
+)
+_OUTDATED_URL_RE = re.compile(
+    r"/(?:archive[sd]?|legacy|old|deprecated|obsolete|historical|end-of-life|eol|sunset)(?:/|$)",
+    re.IGNORECASE,
+)
+_OUTDATED_TEXT_RE = re.compile(
+    r"\b(?:deprecated|obsolete|obsoleted\s+by|superseded|superseded\s+by|archived|"
+    r"end[- ]of[- ]life|eol|outdated|no\s+longer\s+supported|no\s+longer\s+maintained|"
+    r"historical\s+version)\b",
+    re.IGNORECASE,
+)
+_CURRENT_URL_RE = re.compile(r"/(?:latest|current|stable)(?:/|$)", re.IGNORECASE)
+_HISTORICAL_QUERY_RE = re.compile(
+    r"\b(?:deprecated|archive[sd]?|legacy|historical|history|old|outdated|previous\s+to|former|superseded|obsolete|end[- ]of[- ]life|eol)\b",
     re.IGNORECASE,
 )
 _MEASURED_EVIDENCE_RE = re.compile(
@@ -354,7 +396,7 @@ def _token_matches_doc(token: str, doc_tokens: set[str], url_lower: str) -> bool
 
 def _domain_authority(domain: str, url_lower: str, query_lower: str) -> tuple[float, str]:
     if any(bad in domain or bad in url_lower for bad in LOW_SIGNAL_DOMAINS):
-        return 0.30, "Low-signal aggregator or social domain"
+        return 0.24, "Low-signal aggregator or spam domain"
 
     if any(domain == sub or domain.endswith("." + sub) for sub in DOWNRANKED_SUBDOMAINS):
         return 0.48, "Secondary platform subdomain"
@@ -457,7 +499,7 @@ def _primary_type_bonus(domain: str, url_lower: str, query_lower: str) -> float:
 
 
 def _evidence_quality_adjustment(title: str, snippet: str, url_lower: str) -> tuple[float, float, str | None]:
-    """Return (trust_adj, rank_adj, tag) favoring measured evidence over SEO listicles."""
+    """Return (trust_adj, rank_adj, tag) favoring measured evidence over SEO listicles/spam."""
     combined = f"{title} {snippet}"
     is_listicle = bool(_LISTICLE_RE.search(title) or _LISTICLE_RE.search(url_lower))
     is_measured = bool(_MEASURED_EVIDENCE_RE.search(combined))
@@ -465,7 +507,7 @@ def _evidence_quality_adjustment(title: str, snippet: str, url_lower: str) -> tu
     if is_measured and not is_listicle:
         return 0.04, 0.14, "measured evidence"
     if is_listicle and not is_measured:
-        return -0.08, -0.16, "listicle/roundup penalty"
+        return -0.10, -0.24, "listicle/spam penalty"
     return 0.0, 0.0, None
 
 
@@ -607,6 +649,20 @@ def _precision_rank_adjustment(
             adj -= 0.08
         elif "/prizes/" in url_lower:
             adj += 0.04
+
+    # Prefer current official pages and demote outdated/deprecated/archived ones unless requested.
+    wants_historical = bool(_HISTORICAL_QUERY_RE.search(query_lower)) or any(
+        int(yr) < 2023 for yr in _YEAR_RE.findall(query_lower)
+    )
+    if not wants_historical:
+        if _OUTDATED_URL_RE.search(url_lower):
+            adj -= 0.14
+        if _OUTDATED_TEXT_RE.search(title_lower):
+            adj -= 0.12
+        if _CURRENT_URL_RE.search(url_lower) and any(
+            domain == k or domain.endswith("." + k) for k in PRIMARY_AUTHORITY_DOMAINS
+        ):
+            adj += 0.06
 
     return adj
 
@@ -771,7 +827,7 @@ def rank_and_format_results(
     raw_entries: list[dict[str, object]] = []
 
     for cand in ordered_candidates:
-        raw_url = (cand.url or "").strip()
+        raw_url = unwrap_viewer_url((cand.url or "").strip())
         if not raw_url.startswith(("http://", "https://")):
             continue
         dedup = _dedup_key(raw_url)

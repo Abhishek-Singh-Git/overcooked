@@ -95,7 +95,8 @@ class FlameCache:
 
     @staticmethod
     def build_url_key(url: str) -> str:
-        return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()
+        # HTTP requests never send URL fragments; share cached responses across #section links.
+        return hashlib.sha256(url.strip().split("#", 1)[0].encode("utf-8")).hexdigest()
 
     def get_find(self, key: str, max_ttl_seconds: int) -> dict[str, Any] | None:
         if max_ttl_seconds <= 0:

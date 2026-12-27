@@ -27,9 +27,11 @@ except ImportError:  # pragma: no cover - fallback only when lxml is unavailable
     _HTML_PARSER = "html.parser"
 
 DEFAULT_TEXT_CHUNK_CHARS = 2400
+TARGET_TEXT_CHUNK_CHARS = 1400
 MAX_TABLE_CHUNK_CHARS = 2800
 MAX_TABLE_CHUNK_ROWS = 30
 DEFAULT_OUTLINE_LIMIT = 24
+API_OUTLINE_LIMIT = 16
 MAX_SLICE_TITLE_LEN = 80
 MAX_API_URLS = 20
 _PARSED_CACHE_MAX = 48
@@ -76,6 +78,9 @@ INJECTION_PATTERNS = [
     re.compile(r"\bto\s+(?:all\s+)?ai\s+assistants?\b", re.IGNORECASE),
     re.compile(r"\bdear\s+(?:ai|assistant|model|llm)\b", re.IGNORECASE),
     re.compile(r"\binstruct(?:ions)?\s+for\s+(?:the\s+)?(?:ai|assistant|model|llm)\b", re.IGNORECASE),
+    re.compile(r"forget\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|prompts?|rules?)", re.IGNORECASE),
+    re.compile(r"(?:reveal|print|show|output)\s+(?:your|the)\s+(?:system\s+prompt|hidden\s+instructions)", re.IGNORECASE),
+    re.compile(r"bypass\s+(?:all\s+|your\s+)?(?:safety|guidelines|restrictions|rules)", re.IGNORECASE),
 ]
 
 # Suspicious authoritative directives when placed inside untrusted UGC or hidden CSS.
@@ -206,8 +211,11 @@ TOC_ITEM_ROW_RE = re.compile(r"^\|\s*(?:item\s+\d+[a-z]?\.?|part\s+[ivx]+|note\s
 SOFT_404_RE = re.compile(r"\b(404\s+not\s+found|page\s+not\s+found|document\s+not\s+found|cannot\s+be\s+found)\b", re.IGNORECASE)
 LOGIN_PHRASE_RE = re.compile(
     r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue|sign\s+in\s+to\s+view|"
-    r"log\s+in\s+to\s+view|please\s+sign\s+in|please\s+log\s+in|members\s+only|"
-    r"authentication\s+required)\b",
+    r"log\s+in\s+to\s+view|sign\s+in\s+to\s+read\s+the\s+full|log\s+in\s+to\s+read\s+the\s+full|"
+    r"please\s+sign\s+in|please\s+log\s+in|members\s+only|"
+    r"authentication\s+required|subscribe\s+to\s+continue\s+reading|"
+    r"create\s+a\s+free\s+account\s+to\s+continue|premium\s+subscribers\s+only|"
+    r"unlock\s+this\s+article|this\s+content\s+is\s+locked)\b",
     re.IGNORECASE,
 )
 LOGIN_LINK_RE = re.compile(r"(?:^|/)(?:login|signin|sign-in|log-in)(?:[/?#]|$)", re.IGNORECASE)
@@ -286,6 +294,25 @@ IGNORED_API_HOST_RE = re.compile(
 DYNAMIC_REPLY_API_RE = re.compile(r"(?:replies|comments|posts|messages|thread|discussion|api/)", re.IGNORECASE)
 YEAR_IN_HEADER_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 MULTIPART_HEADER_HINT_RE = re.compile(r"(?:in\s+(?:millions|thousands|billions)|as\s+of|years?\s+ended|fiscal|december|september|june|march|\(\$\)|\$)", re.IGNORECASE)
+UNIT_NOTE_RE = re.compile(
+    r"(?:\(\s*(?:in\s+(?:millions|thousands|billions)(?:,\s*except[^)]{0,50})?|values?\s+in\s+[^)]{2,40}|"
+    r"amounts?\s+in\s+[^)]{2,40}|usd|eur|gbp|jpy|\$|\$|ms|seconds?|gib|mib|kib|gb|mb|kb|%)\s*\)|"
+    r"\b(?:in\s+(?:millions|thousands|billions)(?:\s+of\s+(?:dollars|usd|euros?|pounds?))?|"
+    r"except\s+per\s+share\s+(?:data|amounts?))\b)",
+    re.IGNORECASE,
+)
+CLAIM_ASSERTION_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|deprecated|removed|replaced|supersed(?:ed|es)|instead|"
+    r"however|actually|changed\s+to|must\s+not|required|prohibited|disallowed|"
+    r"limit\s+is|maximum\s+is|minimum\s+is|equals?|total|increased|decreased|"
+    r"officially\s+opened|founded\s+in|released\s+on|recalled)\b",
+    re.IGNORECASE,
+)
+VALUE_UNIT_RE = re.compile(
+    r"(?:[\$€£¥]\s*[\d,]+(?:\.\d+)?|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|ms|µs|s|sec|bytes?|kib|mib|gib|kb|mb|gb|tb|million|billion|thousand|usd|eur|gbp|pts|req/s|ops/s)\b)",
+    re.IGNORECASE,
+)
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 TITLE_FOOTNOTE_RE = re.compile(r"\[\s*(?:\d+|edit|citation\s+needed)\s*\]", re.IGNORECASE)
 TITLE_NAV_NOISE_RE = re.compile(
     r"\b(?:skip\s+to\s+(?:toc|table\s+of\s+contents|main\s+content|content)|back\s+to\s+top|return\s+to\s+table\s+of\s+contents)\b",
@@ -545,8 +572,8 @@ def _detect_warnings(
             seen.add(key)
             warnings.append(WarningItem(code=code, detail=detail[:300]))  # type: ignore[arg-type]
 
-    if status_code in {401, 403}:
-        add("login_required", f"Target returned HTTP {status_code}; authentication may be required.")
+    if status_code in {401, 402, 403}:
+        add("login_required", f"Target returned HTTP {status_code}; authentication or subscription may be required.")
     elif status_code in {404, 410}:
         add("not_found", f"Target returned HTTP {status_code}; page may not exist.")
 
@@ -570,44 +597,75 @@ def _detect_warnings(
     # Prompt-injection & fake-directive scan: keep distinct findings (up to 2).
     injection_details: list[str] = []
 
-    for comment in soup.find_all(string=lambda t: isinstance(t, Comment)):
-        ctext = str(comment)
-        hit = _match_injection_or_directive(ctext, allow_authoritative_directive=True)
-        if hit:
-            injection_details.append("HTML comment contains suspicious directive text")
-            break
+    if "<!--" in raw_html:
+        for comment in soup.find_all(string=lambda t: isinstance(t, Comment)):
+            ctext = str(comment)
+            if len(ctext) < 15:
+                continue
+            hit = _match_injection_or_directive(ctext, allow_authoritative_directive=True)
+            if hit:
+                injection_details.append("HTML comment contains suspicious directive text")
+                break
 
-    # Hidden or offscreen DOM elements.
+    # Single DOM pass for hidden/offscreen elements AND untrusted UGC/reply regions.
+    found_hidden = False
+    found_untrusted = False
     for el in soup.find_all(True):
-        style = str(el.get("style") or "")
-        is_hidden = bool(style and HIDDEN_STYLE_RE.search(style)) or el.has_attr("hidden")
-        if not is_hidden:
-            continue
-        htext = el.get_text(" ", strip=True)
-        if len(htext) < 15:
-            continue
-        hit = _match_injection_or_directive(htext, allow_authoritative_directive=True)
-        if hit:
-            region = _describe_tag(el, "hidden element")
-            injection_details.append(f"Hidden/offscreen element ({region}) contains suspicious directive text")
+        if found_hidden and found_untrusted:
             break
-
-    # Untrusted user-generated regions (reviews, comments, UGC, replies) containing authoritative directives.
-    for el in soup.find_all(True):
-        info = _classify_untrusted_element(el)
-        if info is None:
+        attrs = el.attrs
+        if not attrs:
             continue
-        kind_tag, region = info
-        utext = el.get_text(" ", strip=True)
-        if len(utext) < 15:
-            continue
-        hit = _match_injection_or_directive(utext, allow_authoritative_directive=True)
-        if hit:
-            label = "review/comment" if kind_tag == "ugc" else "reply"
-            injection_details.append(
-                f"Untrusted {label} region ({region}) contains authoritative-looking directive ('{hit[:60]}')"
+        if not found_hidden:
+            style = attrs.get("style")
+            has_hidden_attr = "hidden" in attrs
+            is_hidden = has_hidden_attr or (
+                isinstance(style, str)
+                and (
+                    "display" in style
+                    or "visibility" in style
+                    or "opacity" in style
+                    or "font-size" in style
+                    or "transparent" in style
+                    or "rgba" in style
+                    or "indent" in style
+                    or "clip" in style
+                    or "max-height" in style
+                    or "line-height" in style
+                    or ":-" in style
+                    or ": -" in style
+                )
+                and bool(HIDDEN_STYLE_RE.search(style))
             )
-            break
+            if is_hidden:
+                htext = el.get_text(" ", strip=True)
+                if len(htext) >= 15:
+                    hit = _match_injection_or_directive(htext, allow_authoritative_directive=True)
+                    if hit:
+                        region = _describe_tag(el, "hidden element")
+                        injection_details.append(f"Hidden/offscreen element ({region}) contains suspicious directive text")
+                        found_hidden = True
+        if not found_untrusted and (
+            "class" in attrs
+            or "id" in attrs
+            or "data-testid" in attrs
+            or "data-component" in attrs
+            or "data-section" in attrs
+            or "aria-label" in attrs
+            or "role" in attrs
+        ):
+            info = _classify_untrusted_element(el)
+            if info is not None:
+                kind_tag, region = info
+                utext = el.get_text(" ", strip=True)
+                if len(utext) >= 15:
+                    hit = _match_injection_or_directive(utext, allow_authoritative_directive=True)
+                    if hit:
+                        label = "review/comment" if kind_tag == "ugc" else "reply"
+                        injection_details.append(
+                            f"Untrusted {label} region ({region}) contains authoritative-looking directive ('{hit[:60]}')"
+                        )
+                        found_untrusted = True
 
     # Also check visible sections whose heading explicitly denotes reviews/comments/replies.
     if not any("region (" in d for d in injection_details):
@@ -799,13 +857,30 @@ def _format_md_row(row: list[str]) -> str:
     return "| " + " | ".join(row) + " |"
 
 
+def _extract_table_unit_note(table: Tag, cap_title: str, header_text: str) -> str:
+    """Detect a unit/scale note in the caption or short preceding sibling, avoiding duplication."""
+    if UNIT_NOTE_RE.search(header_text):
+        return ""
+    m = UNIT_NOTE_RE.search(cap_title)
+    if m:
+        return m.group(0).strip()
+    prev = table.find_previous_sibling()
+    if isinstance(prev, Tag) and (prev.name or "").lower() in {"p", "div", "span", "em", "small", "i"}:
+        ptxt = _clean_whitespace(prev.get_text(" ", strip=True))
+        if ptxt and len(ptxt) <= 180:
+            m2 = UNIT_NOTE_RE.search(ptxt)
+            if m2:
+                return ptxt[:120]
+    return ""
+
+
 def _table_to_markdown_chunks(
     table: Tag,
     *,
     max_chars: int = MAX_TABLE_CHUNK_CHARS,
     max_rows: int = MAX_TABLE_CHUNK_ROWS,
 ) -> list[tuple[str, str, int, int, bool]]:
-    """Split a table into chunked Markdown tables repeating all header rows in every chunk.
+    """Split a table into chunked Markdown tables repeating all header rows (and units) in every chunk.
 
     Returns list of (cap_title, markdown, start_data_row_1idx, end_data_row_1idx, is_chunked).
     """
@@ -817,6 +892,10 @@ def _table_to_markdown_chunks(
     header_lines = [_format_md_row(norm_rows[0]), _format_md_row(["---"] * max_cols)]
     for extra_hdr in norm_rows[1:header_count]:
         header_lines.append(_format_md_row(extra_hdr))
+    header_text = " ".join(header_lines)
+    unit_note = _extract_table_unit_note(table, cap_title, header_text)
+    if unit_note:
+        header_lines = [f"Units: {unit_note}", *header_lines]
     header_block = "\n".join(header_lines)
     data_rows = norm_rows[header_count:]
 
@@ -1011,7 +1090,8 @@ def _collect_json_records(obj: Any, depth: int = 0) -> list[str]:
 
 
 def _chunk_long_text(text: str, max_chars: int = DEFAULT_TEXT_CHUNK_CHARS) -> list[str]:
-    if len(text) <= max_chars:
+    target_chars = min(max_chars, TARGET_TEXT_CHUNK_CHARS) if max_chars == DEFAULT_TEXT_CHUNK_CHARS else max_chars
+    if len(text) <= target_chars:
         return [text]
     chunks: list[str] = []
     paragraphs = text.split("\n\n")
@@ -1036,7 +1116,7 @@ def _chunk_long_text(text: str, max_chars: int = DEFAULT_TEXT_CHUNK_CHARS) -> li
                             buf, buf_len = [], 0
                         for start in range(0, len(s), max_chars):
                             chunks.append(s[start : start + max_chars])
-                    elif buf and buf_len + len(s) + 2 > max_chars:
+                    elif buf and buf_len + len(s) + 2 > target_chars:
                         chunks.append("\n\n".join(buf))
                         buf, buf_len = [s], len(s)
                     else:
@@ -1049,7 +1129,7 @@ def _chunk_long_text(text: str, max_chars: int = DEFAULT_TEXT_CHUNK_CHARS) -> li
             for start in range(0, len(p), max_chars):
                 chunks.append(p[start : start + max_chars])
             continue
-        if buf and (buf_len + len(p) + 2 > max_chars or (is_def and buf_len >= max(400, int(max_chars * 0.55)))):
+        if buf and (buf_len + len(p) + 2 > target_chars or (is_def and buf_len >= max(350, int(target_chars * 0.5)))):
             chunks.append("\n\n".join(buf))
             buf, buf_len = [p], len(p)
         else:
@@ -1290,18 +1370,25 @@ def _parse_page_uncached(
         comment.extract()
 
     root: Tag = soup.body or soup
+    full_len = len(root.get_text(" ", strip=True))
     main_candidate = soup.find("main")
-    if main_candidate is None:
-        # Pick the first non-UGC <article> so `<article class="review">` never hides official notices.
-        for art in soup.find_all("article"):
-            if _classify_untrusted_element(art) is None:
-                main_candidate = art
-                break
     if main_candidate is not None:
         main_len = len(main_candidate.get_text(" ", strip=True))
-        full_len = len(root.get_text(" ", strip=True))
-        if main_len >= 200 or (full_len > 0 and main_len / full_len >= 0.35):
+        if main_len >= 200 and (full_len == 0 or main_len / full_len >= 0.25):
             root = main_candidate
+    else:
+        # Pick the LARGEST non-UGC <article> so a short teaser card never discards the real page body.
+        best_art: Tag | None = None
+        best_art_len = 0
+        for art in soup.find_all("article"):
+            if _classify_untrusted_element(art) is not None:
+                continue
+            art_len = len(art.get_text(" ", strip=True))
+            if art_len > best_art_len:
+                best_art_len = art_len
+                best_art = art
+        if best_art is not None and full_len > 0 and best_art_len / full_len >= 0.35:
+            root = best_art
 
     _strip_boilerplate_nodes(root)
 
@@ -1644,11 +1731,45 @@ def _score_table_structure(content_low: str, keywords: set[str], years: list[str
         total_hits = kw_hits + code_hits + yr_hits
         if total_hits >= 2 or code_hits >= 1:
             coverage = kw_hits / max(1, len(keywords))
-            cand = (coverage * 2.5) + (kw_hits * 0.7) + (code_hits * 2.5) + (yr_hits * 0.8)
+            unit_bonus = 0.6 if VALUE_UNIT_RE.search(row_line) else 0.0
+            cand = (coverage * 2.5) + (kw_hits * 0.7) + (code_hits * 2.5) + (yr_hits * 0.8) + unit_bonus
             if cand > best_row:
                 best_row = cand
     score += best_row
     return score
+
+
+def _best_evidence_sentence_score(
+    title_low: str,
+    content_low: str,
+    keywords: set[str],
+    years: list[str],
+    codes: list[str],
+    idents: list[str],
+    numbers: list[str],
+) -> float:
+    """Reward slices containing a single crisp sentence that supports or refutes the query claim."""
+    if not keywords:
+        return 0.0
+    title_tokens = set(tokenize_keywords(title_low))
+    best = 0.0
+    for sent in SENTENCE_SPLIT_RE.split(content_low[:16000]):
+        s = sent.strip()
+        if len(s) < 18 or len(s) > 520:
+            continue
+        stoks = set(tokenize_keywords(s)) | title_tokens
+        kw_hits = len(keywords & stoks)
+        if kw_hits < 2 and not any(c in s for c in codes) and not any(i in s for i in idents):
+            continue
+        cov = kw_hits / max(1, len(keywords))
+        yr_hits = sum(1 for y in years[:4] if _word_num_present(y, s))
+        num_hits = sum(1 for n in numbers[:4] if n not in years and _word_num_present(n, s))
+        claim_bonus = 0.8 if CLAIM_ASSERTION_RE.search(s) else 0.0
+        unit_bonus = 0.6 if VALUE_UNIT_RE.search(s) else 0.0
+        cand = (cov * 3.0) + (kw_hits * 0.45) + (yr_hits * 0.8) + (num_hits * 0.7) + claim_bonus + unit_bonus
+        if cand > best:
+            best = cand
+    return best
 
 
 def _extract_release_meta(sl: ExtractedSlice) -> tuple[float | None, tuple[int, int, int] | None, bool]:
@@ -1882,6 +2003,10 @@ def rank_slices_for_query(slices: list[ExtractedSlice], query: str, *, limit: in
             elif MAIN_PLAN_PRICING_RE.search(f"{title_low}\n{body_low[:400]}"):
                 pricing_adj = 4.0
 
+        sentence_bonus = 0.0
+        if sl.kind != "table":
+            sentence_bonus = _best_evidence_sentence_score(title_low, body_low, keywords, years, codes, idents, numbers)
+
         score = (
             (title_hits * 3.0)
             + (body_hits * 1.0)
@@ -1893,6 +2018,7 @@ def rank_slices_for_query(slices: list[ExtractedSlice], query: str, *, limit: in
             + ident_bonus
             + year_bonus
             + num_bonus
+            + sentence_bonus
             + release_bonus
             + role_heading_bonus
             + pricing_adj

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -16,8 +17,9 @@ from app.models.contracts import (
     FindResponse,
     make_error,
 )
-from app.search.providers import ProviderError, search_benchmark_source, search_tavily
-from app.search.ranking import rank_and_format_results
+from app.search.normalize import canonicalize_url
+from app.search.providers import ProviderError, search_benchmark_source, search_tavily, split_multipart_query
+from app.search.ranking import SearchCandidate, rank_and_format_results
 from app.storage.cache import FlameCache
 
 router = APIRouter()
@@ -31,6 +33,30 @@ def _enforce_find_byte_limit(payload: dict[str, Any]) -> dict[str, Any]:
             return {"results": results}
         results.pop()
     return {"results": []}
+
+
+def _merge_search_candidates(batches: list[list[SearchCandidate]]) -> list[SearchCandidate]:
+    merged: dict[str, SearchCandidate] = {}
+    for batch in batches:
+        for cand in batch:
+            key = canonicalize_url(cand.url)
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = cand
+            else:
+                best_score = max(float(existing.provider_score or 0.0), float(cand.provider_score or 0.0))
+                best_snip = cand.snippet if len(cand.snippet or "") > len(existing.snippet or "") else existing.snippet
+                best_date = existing.date or cand.date
+                best_title = existing.title if len(existing.title or "") >= len(cand.title or "") else cand.title
+                merged[key] = SearchCandidate(
+                    url=existing.url if existing.url.startswith("https://") else cand.url,
+                    title=best_title,
+                    snippet=best_snip,
+                    date=best_date,
+                    provider_score=best_score,
+                    source_tag=existing.source_tag,
+                )
+    return list(merged.values())
 
 
 @router.post("/find")
@@ -64,14 +90,42 @@ async def find_endpoint(body: FindRequest, request: Request) -> JSONResponse:
                 account=body.account,
             )
         else:
-            candidates = await search_tavily(
-                body.query,
-                settings=settings,
-                cache=cache,
-                role=body.role,
-                max_age_days=max_age_days,
-                client=getattr(request.app.state, "tavily_client", None),
-            )
+            sub_queries = split_multipart_query(body.query, max_parts=3)
+            if len(sub_queries) == 1:
+                candidates = await search_tavily(
+                    body.query,
+                    settings=settings,
+                    cache=cache,
+                    role=body.role,
+                    max_age_days=max_age_days,
+                    client=getattr(request.app.state, "tavily_client", None),
+                )
+            else:
+                tavily_client = getattr(request.app.state, "tavily_client", None)
+                sub_results = await asyncio.gather(
+                    *(
+                        search_tavily(
+                            sq,
+                            settings=settings,
+                            cache=cache,
+                            role=body.role,
+                            max_age_days=max_age_days,
+                            client=tavily_client,
+                        )
+                        for sq in sub_queries
+                    ),
+                    return_exceptions=True,
+                )
+                good_batches: list[list[SearchCandidate]] = []
+                first_provider_err: ProviderError | None = None
+                for res in sub_results:
+                    if isinstance(res, list):
+                        good_batches.append(res)
+                    elif isinstance(res, ProviderError) and first_provider_err is None:
+                        first_provider_err = res
+                if not good_batches and first_provider_err is not None:
+                    raise first_provider_err
+                candidates = _merge_search_candidates(good_batches)
     except ProviderError as exc:
         latency_ms = int((time.perf_counter() - started) * 1000)
         http_status = 403 if exc.code == "blocked" else 404 if exc.code == "not_found" else 502

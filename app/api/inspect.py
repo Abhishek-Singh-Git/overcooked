@@ -19,7 +19,7 @@ from app.extraction.browser import (
     resolve_dynamic_page,
 )
 from app.extraction.fetch import FetchError, fetch_url
-from app.extraction.html import parse_page, rank_slices_for_query
+from app.extraction.html import API_OUTLINE_LIMIT, parse_page, rank_slices_for_query
 from app.models.contracts import (
     MAX_INSPECT_BYTES,
     InspectRequest,
@@ -107,7 +107,7 @@ async def inspect_endpoint(body: InspectRequest, request: Request) -> JSONRespon
                 allow_browser=False,
             )
 
-    ordered = rank_slices_for_query(parsed.slices, body.query)
+    ordered = rank_slices_for_query(parsed.slices, body.query, limit=API_OUTLINE_LIMIT)
     outline = [
         OutlineSlice(
             slice_id=sl.slice_id,

@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 
 from app.config import Settings
 from app.models.contracts import AccountCredentials
-from app.search.normalize import UnsafeURLError, same_host, validate_public_url
+from app.search.normalize import UnsafeURLError, same_host, unwrap_viewer_url, validate_public_url
 from app.storage.cache import FlameCache
 
 
@@ -630,8 +630,9 @@ async def fetch_url(
     accept: str | None = None,
 ) -> FetchResult:
     """Fetch a URL safely, using cache only when unauthenticated."""
+    target = unwrap_viewer_url(url)
     try:
-        validated = validate_public_url(url, allow_private_hosts=settings.allow_private_hosts)
+        validated = validate_public_url(target, allow_private_hosts=settings.allow_private_hosts)
     except UnsafeURLError as exc:
         raise FetchError("blocked", str(exc)) from exc
 

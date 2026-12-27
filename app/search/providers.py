@@ -44,6 +44,60 @@ _AUTH_UTILITY_PATH_RE = re.compile(
     r"^/(?:login|signin|sign-in|logout|log-out|signup|sign-up|auth/login|account/login)(?:/|$)",
     re.IGNORECASE,
 )
+_VS_SPLIT_RE = re.compile(r"\s+(?:vs\.?|versus)\s+", re.IGNORECASE)
+_MULTICLAUSE_AND_RE = re.compile(
+    r"(?:,\s+and\s+(?:also\s+|what|who|when|where|which|how|why)\b|\s+and\s+also\s+)",
+    re.IGNORECASE,
+)
+_QUESTION_SPLIT_RE = re.compile(r"\?+\s+(?=[A-Z0-9])")
+
+
+def split_multipart_query(query: str, max_parts: int = 3) -> list[str]:
+    """Conservatively split genuinely multi-part queries into <= max_parts sub-queries.
+
+    Returns [query] for single-part queries so normal searches spend only 1 Tavily credit.
+    """
+    cleaned = " ".join((query or "").split()).strip()
+    if not cleaned or max_parts <= 1:
+        return [cleaned] if cleaned else []
+
+    raw_parts: list[str] = []
+
+    # 1. Explicit multiple sentences/questions separated by '?'
+    if cleaned.count("?") >= 2:
+        raw_parts = [p.strip(" ?;,.") for p in _QUESTION_SPLIT_RE.split(cleaned) if p.strip(" ?;,.")]
+    # 2. Explicit semicolon-separated sub-asks
+    elif ";" in cleaned:
+        segs = [p.strip(" ;,.") for p in cleaned.split(";") if p.strip(" ;,.")]
+        if len(segs) >= 2 and all(len(tokenize_keywords(s)) >= 2 for s in segs[:max_parts]):
+            raw_parts = segs
+    # 3. Explicit X vs Y comparison
+    elif _VS_SPLIT_RE.search(cleaned):
+        vs_parts = [p.strip(" ?;,.") for p in _VS_SPLIT_RE.split(cleaned, maxsplit=1) if p.strip(" ?;,.")]
+        if len(vs_parts) == 2 and all(len(tokenize_keywords(p)) >= 1 for p in vs_parts):
+            raw_parts = [cleaned, vs_parts[0], vs_parts[1]]
+    # 4. Long compound question joined by ", and what/who/when/..." or "and also"
+    elif len(cleaned.split()) >= 9 and _MULTICLAUSE_AND_RE.search(cleaned):
+        clauses = [p.strip(" ?;,.") for p in _MULTICLAUSE_AND_RE.split(cleaned, maxsplit=1) if p.strip(" ?;,.")]
+        if len(clauses) == 2 and all(len(tokenize_keywords(c)) >= 2 for c in clauses):
+            raw_parts = [cleaned, clauses[0], clauses[1]]
+
+    if len(raw_parts) < 2:
+        return [cleaned]
+
+    deduped: list[str] = []
+    seen_low: set[str] = set()
+    for part in raw_parts:
+        if len(part) < 4:
+            continue
+        key = part.lower()
+        if key in seen_low:
+            continue
+        seen_low.add(key)
+        deduped.append(part)
+        if len(deduped) >= max_parts:
+            break
+    return deduped if len(deduped) >= 2 else [cleaned]
 
 
 def _is_allowed_source_link(candidate_url: str, base_url: str) -> bool:

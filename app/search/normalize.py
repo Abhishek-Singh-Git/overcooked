@@ -7,7 +7,7 @@ import re
 import socket
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 TRACKING_PARAMS = {
     "utm_source",
@@ -161,6 +161,33 @@ def validate_public_url(url: str, *, allow_private_hosts: bool = False) -> str:
                 if _is_blocked_ip(resolved):
                     raise UnsafeURLError(f"Host '{host}' resolves to a blocked private/internal address.")
     return cleaned
+
+
+def unwrap_viewer_url(url: str) -> str:
+    """Unwrap SEC EDGAR Inline XBRL JS viewer URLs (/ix?doc=/Archives/...) to the direct HTML filing."""
+    raw = (url or "").strip()
+    if not raw or "ix" not in raw.lower():
+        return raw
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if not (host == "sec.gov" or host.endswith(".sec.gov")):
+            return raw
+        if path not in {"/ix", "/ix.html"}:
+            return raw
+        params = dict(parse_qsl(parsed.query, keep_blank_values=False))
+        doc_path = unquote(params.get("doc") or "").strip()
+        if doc_path.startswith("/Archives/"):
+            return urlunparse(("https", parsed.netloc or "www.sec.gov", doc_path, "", "", ""))
+        if doc_path.startswith(("http://", "https://")):
+            doc_parsed = urlparse(doc_path)
+            doc_host = (doc_parsed.hostname or "").lower()
+            if doc_host == "sec.gov" or doc_host.endswith(".sec.gov"):
+                return doc_path
+    except ValueError:
+        return raw
+    return raw
 
 
 def canonicalize_url(url: str) -> str:
